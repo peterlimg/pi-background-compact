@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const cacheType = "background-compact:prepared:v1";
+const shutdownGraceMs = 1000;
 type Preparation = SessionBeforeCompactEvent["preparation"];
 type Pending = {
   controller: AbortController;
@@ -136,6 +137,7 @@ export default function backgroundCompact(pi: ExtensionAPI) {
   let mode: "off" | "shadow" | "on" = "on";
   let pending: Pending | undefined;
   let inFlight: Promise<void> | undefined;
+  let closed = false;
   let status = "idle";
   let unsubscribe: (() => void) | undefined = pi.on("turn_end", prepareAfterTurn);
 
@@ -213,12 +215,17 @@ export default function backgroundCompact(pi: ExtensionAPI) {
         const stream = ctx.modelRegistry.streamSimple(target, context, options);
         const response = await stream.result();
         const actual = response.responseModel ?? response.model;
-        if (ctx.sessionManager.getSessionId() === job.session) {
+        if (!closed && ctx.sessionManager.getSessionId() === job.session) {
           pi.appendUsage({ kind: "background_compact", provider: response.provider, model: actual, usage: response.usage });
         }
         signal.throwIfAborted();
         if (response.stopReason === "error") return stream;
-        if (actual !== target.id || response.provider !== target.provider) throw new Error("Different summary model");
+        const alias = actual.replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/, "");
+        const fallback = actual !== target.id && target.compat && "allowedFallbackModels" in target.compat
+          && target.compat.allowedFallbackModels?.some(m => m.provider === response.provider && (m.model === actual || m.model === alias));
+        if (response.model !== target.id || response.provider !== target.provider || fallback) {
+          throw new Error("Different summary model");
+        }
         if (response.stopReason !== "stop" || !response.content.some(b => b.type === "text" && b.text.trim())) {
           throw new Error("Incomplete background summary");
         }
@@ -302,6 +309,14 @@ export default function backgroundCompact(pi: ExtensionAPI) {
     unsubscribe?.();
     mode = "off";
     reset();
-    await inFlight;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (!inFlight) return;
+      const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, shutdownGraceMs); });
+      await Promise.race([inFlight, deadline]);
+    } finally {
+      closed = true;
+      clearTimeout(timer);
+    }
   });
 }

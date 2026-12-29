@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { mock } from 'node:test';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,7 +18,9 @@ const summaryInputs = [];
 let stall = false;
 let finishSummary;
 let aborted = false;
+let ignoreAbort = false;
 let overflow = false;
+let summaryModel = { responseModel: 'test-2026-12-29' };
 
 function streamSimple(model, context, options) {
   const stream = createAssistantMessageEventStream();
@@ -27,6 +30,7 @@ function streamSimple(model, context, options) {
   const message = { role: 'assistant', model: model.id, provider: model.provider, api: model.api,
     content: [{ type: 'text', text }], timestamp: Date.now(), stopReason: 'stop',
     usage: { ...cost, totalTokens: tokens, input: tokens - 1, output: 1, cost } };
+  if (summary) Object.assign(message, summaryModel);
   if (!summary && overflow) {
     overflow = false;
     stream.push({ type: 'error', reason: 'error', error: { ...message, stopReason: 'error', errorMessage: 'context window exceeded' } });
@@ -35,6 +39,7 @@ function streamSimple(model, context, options) {
     finishSummary = (reason = 'stop') => stream.push({ type: 'done', reason, message: { ...message, stopReason: reason } });
     options.signal.addEventListener('abort', () => {
       aborted = true;
+      if (ignoreAbort) return;
       setImmediate(() => stream.push({ type: 'error', reason: 'aborted', error: { ...message, stopReason: 'aborted' } }));
     });
   } else {
@@ -48,7 +53,8 @@ const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), mo
 let session;
 try {
   const provider = { api: 'offline-test', baseUrl: 'https://example.invalid', apiKey: 'offline', streamSimple,
-    models: ['test', 'other'].map(id => ({ id, name: id, input: ['text'], reasoning: false, contextWindow: 100000, maxTokens: 4096, cost })) };
+    models: ['test', 'other'].map(id => ({ id, name: id, input: ['text'], reasoning: false, contextWindow: 100000, maxTokens: 4096, cost,
+      compat: { allowedFallbackModels: [{ provider: 'fixture', model: 'fallback', cost }] } })) };
   mkdirSync(join(dir, 'extensions'));
   symlinkSync(extension, join(dir, 'extensions/background-compact'));
   runtime.registerProvider('fixture', provider);
@@ -124,7 +130,9 @@ try {
   assert.equal(latest().tokensBefore, 92000);
   assert.match(latest().summary, /checkpoint 1[\s\S]*Later updates[\s\S]*take precedence[\s\S]*checkpoint 2/);
   assert.deepEqual(latest().details.readFiles, ['first.txt']);
-  assert.equal(manager.getBranch().filter(e => e.kind === 'background_compact').length, 2);
+  const usage = () => manager.getBranch().filter(e => e.kind === 'background_compact');
+  assert.deepEqual(usage().map(e => e.model), ['test-2026-12-29', 'test-2026-12-29']);
+  summaryModel = {};
   const retained = manager.buildSessionProjection().messages.filter(m => m.role === 'user');
   assert.equal(retained.length, 1);
   assert(JSON.stringify(retained[0].content).includes(recent));
@@ -149,7 +157,6 @@ try {
   assert(summaries > prepared);
   assert.equal(latest().fromHook, false);
   await session.prompt('/bg-compact on');
-  const usage = () => manager.getBranch().filter(e => e.kind === 'background_compact');
   const priorUsage = usage().length;
   stall = true;
   await turn(tail, 80000);
@@ -268,6 +275,43 @@ try {
   await expectFallback('discarded before restart', () => session.prompt('/bg-compact off'));
   await expectFallback('different retention settings', undefined, { keepRecentTokens: 110 });
   await expectFallback('different model', undefined, { keepRecentTokens: 110, model: 'other' });
+  for (const mismatch of [
+    { model: 'test', responseModel: 'other' }, { provider: 'different' },
+    { responseModel: 'fallback' }, { responseModel: 'fallback-2026-12-29' }, { responseModel: 'fallback-20261229' },
+  ]) {
+    summaryModel = mismatch;
+    const previous = latest();
+    const before = usage().length;
+    await turn(tail, 80000);
+    assert.equal(usage().length, before + 1);
+    await turn('reject wrong model', 92000);
+    assert.notEqual(latest().id, previous.id);
+    assert.equal(latest().fromHook, false, JSON.stringify(mismatch));
+  }
+  summaryModel = {};
+  const beforeTimeout = usage().length;
+  const priorEntry = saved();
+  stall = ignoreAbort = true;
+  aborted = false;
+  await turn(tail, 80000);
+  const oldRunner = session.extensionRunner;
+  const timeout = setTimeout(() => assert.fail('reload hung on an unresponsive provider'), 3000);
+  try {
+    await session.reload();
+  } finally {
+    clearTimeout(timeout);
+  }
+  assert(aborted);
+  ignoreAbort = false;
+  const staleAccess = mock.method(oldRunner, 'assertActive');
+  finishSummary();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(staleAccess.mock.callCount(), 0, 'late responses must not access the old session');
+  staleAccess.mock.restore();
+  assert.equal(usage().length, beforeTimeout, 'late usage must not reach a reloaded session');
+  assert.equal(saved(), priorEntry, 'late response must not save a summary');
+  await turn(tail, 80000);
+  assert(usage().length > beforeTimeout, 'reloaded session should prepare normally');
   assert.deepEqual(errors, []);
   console.log('Persistent and incremental compaction, in-flight reuse, cancellation, opt-out, retained messages, files, fallback and reload accounting passed');
 } finally {

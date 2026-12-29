@@ -23,7 +23,9 @@ In active mode, Pi saves the completed first pass as a custom entry in the sessi
 
 On restart or reload, the extension checks the active branch, session, summarized messages, model, thinking level and compaction settings. A matching summary can be reused without paying for the first pass again. New messages still go through the incremental pass when needed. A context edit, later compaction, or switching to off or shadow prevents reuse. Check `/bg-compact` for “restored from session”.
 
-On reload, session switch or quit, Pi cancels any background request and waits for the provider to report final usage so it counts toward the original session. If the provider ignores cancellation, shutdown can stall. Normal turns don't wait for cancellation.
+Providers may resolve a model alias to a dated name. The extension checks the requested model and provider, and records usage under the name the provider reports. It rejects configured fallback names, including names with a `-YYYY-MM-DD` or `-YYYYMMDD` suffix. Pi can't distinguish an undeclared provider substitution from an alias.
+
+On reload, session switch or quit, the extension cancels any background request and waits up to one second for final usage. Usage received during that window counts toward the original session. Later responses are ignored, so Pi's totals may omit charges if a provider ignores cancellation. Normal turns don't wait for cancellation.
 
 Pi handles compaction normally when the summary is missing, incomplete or stale. This extension skips virtual models and histories containing context edits. It carries forward file lists from its own checkpoints while loaded, including when falling back to Pi.
 
